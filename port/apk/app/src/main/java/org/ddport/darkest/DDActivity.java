@@ -97,6 +97,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
 import java.util.stream.Stream;
@@ -134,7 +135,7 @@ import org.w3c.dom.Node;
  * and types into it; hardware keyboards always reach the game. While the trinket inventory or the
  * provisions are open, a Shift button holds Shift, which makes a click sell the trinket; anywhere,
  * zoom in shows it and zoom out hides it. In a dungeon outside a battle, two
- * arrow buttons hold Left or Right, which walks the party.
+ * arrow buttons hold Left or Right, which walks the party; the card can turn them off.
  * When the game finds an achievement done for the first time on this phone, a card says so for a few
  * seconds; the Escape menu also gets an Achievements button, which lists them all (see Achievements).
  * Four fingers held share the logs (see sendLogs).
@@ -202,6 +203,8 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
     private boolean shiftHeld;  // the Shift button holds Shift down in the game
     private Button walkLeft, walkRight;   // over the game while the party can walk (see onWalkScreen)
     private int walkHeld;       // the arrow key's scancode a walk button holds down in the game, 0: none
+    private boolean walkScreen; // the party can walk (see onWalkScreen)
+    private boolean walkButtons;      // the walk buttons show while it can (a choice on the controls card)
     private boolean touchMode;  // the finger is the mouse (see touch), not a trackpad (see trackpad)
     private boolean holdRightClick;   // touch mode: a finger held still right-clicks, not a two-finger tap
     private boolean touchCursor;      // touch mode: the cursor is drawn (the trackpad always draws it)
@@ -968,6 +971,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         touchMode = prefs.getBoolean("touch", false);
         holdRightClick = prefs.getBoolean("holdRightClick", true);
         touchCursor = prefs.getBoolean("touchCursor", true);
+        walkButtons = prefs.getBoolean("walkButtons", true);
         view = new GameView(this);
         view.getHolder().setFixedSize(gameW, gameH);
         view.getHolder().addCallback(this);
@@ -1632,15 +1636,22 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
 
     /**
      * Called by ddview (on its render thread) when the party can start or stop walking: in a dungeon,
-     * outside a battle. A held arrow is released with it.
+     * outside a battle.
      */
     private void onWalkScreen(boolean on) {
         handler.post(() -> {
-            if (!on)
-                holdWalk(0);
-            walkLeft.setVisibility(on ? View.VISIBLE : View.GONE);
-            walkRight.setVisibility(on ? View.VISIBLE : View.GONE);
+            walkScreen = on;
+            showWalk();
         });
+    }
+
+    /** The walk buttons show while the party can walk, unless the controls card turned them off; a held arrow is released with them. */
+    private void showWalk() {
+        boolean show = walkScreen && walkButtons;
+        if (!show)
+            holdWalk(0);
+        walkLeft.setVisibility(show ? View.VISIBLE : View.GONE);
+        walkRight.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
     // the pros and cons of each way to right-click in touch mode, under its buttons on the controls card
@@ -1669,14 +1680,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         LinearLayout ways = new LinearLayout(c);
         ways.addView(holdButton = controlsButton(c, "Hold", v -> setHoldRightClick(true)));
         ways.addView(twoFingerButton = controlsButton(c, "Two-finger tap", v -> setHoldRightClick(false)));
-        CheckBox cursor = new CheckBox(c);
-        cursor.setText("Show cursor");
-        cursor.setTextSize(16);
-        cursor.setTextColor(TEXT);
-        cursor.setButtonTintList(ColorStateList.valueOf(ACCENT));
-        cursor.setFocusable(false);
-        cursor.setChecked(touchCursor);
-        cursor.setOnCheckedChangeListener((b, checked) -> setTouchCursor(checked));
+        CheckBox cursor = checkBox(c, "Show cursor", touchCursor, this::setTouchCursor);
         LinearLayout touch = new LinearLayout(c);
         touch.setOrientation(LinearLayout.VERTICAL);
         touch.addView(cursor);
@@ -1689,12 +1693,25 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         rightClickNote.setMaxWidth(Math.max(modes.getMeasuredWidth(), ways.getMeasuredWidth()));
         touch.addView(rightClickNote, below(c, 8));
         card.addView(touchOptions = touch, below(c, 8));
+        card.addView(checkBox(c, "Walk buttons", walkButtons, this::setWalkButtons), below(c, 8));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
         lp.leftMargin = lp.topMargin = dp(c, 16);
         card.setLayoutParams(lp);
         showControls();
         return controlsCard = card;
+    }
+
+    private static CheckBox checkBox(Context c, String text, boolean checked, Consumer<Boolean> change) {
+        CheckBox b = new CheckBox(c);
+        b.setText(text);
+        b.setTextSize(16);
+        b.setTextColor(TEXT);
+        b.setButtonTintList(ColorStateList.valueOf(ACCENT));
+        b.setFocusable(false);
+        b.setChecked(checked);
+        b.setOnCheckedChangeListener((v, on) -> change.accept(on));
+        return b;
     }
 
     private Button controlsButton(Context c, String text, View.OnClickListener click) {
@@ -1719,6 +1736,13 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         touchCursor = show;
         getPreferences(MODE_PRIVATE).edit().putBoolean("touchCursor", show).apply();
         nativeShowCursor(!touchMode || touchCursor);
+    }
+
+    /** Shows the walk buttons in a dungeon (true) or not, and keeps the choice. */
+    private void setWalkButtons(boolean show) {
+        walkButtons = show;
+        getPreferences(MODE_PRIVATE).edit().putBoolean("walkButtons", show).apply();
+        showWalk();
     }
 
     /** Touch mode: picks a held finger (true) or a two-finger tap to right-click, and keeps the choice. */

@@ -1654,3 +1654,8 @@ Asked for: an "Achievement unlocked" pop-up drawn by the app at the moment of un
 - [x] Moved onto `origin/main`: the work had started 23 commits behind (0.5.3 to 0.6.2). Conflicts were only additions on both sides (imports, symbol lookups, notes). The own save reader gave way to upstream's `SaveFile`: `SaveFile` + `flag` + the table, compiled with the JBR, give the same 41 ids for the Steam save, and `SaveFile` refuses the truncated save as damaged.
 - [ ] Not tested on a phone: the A34 has the debug build installed, but no game imported yet. The Achievements button was then moved to 32 dp from the top and right edges (it was 16), on request.
 - [x] Released as 0.7.0 (versionCode 20, tag on `13cd071`), on request before any phone test. Signed with the upload key (`963301da…3196934`, checked with `apksigner`), with `get-steam-game.bat`, `get-saves.bat` and `get-steam-mods.bat`; the downloaded APK matches the signed one.
+
+## Hiding the walk buttons (2026-11-30)
+A player asked for a way to hide the ◀ ▶ walk buttons. A **Walk buttons** checkbox at the bottom of the Controls card (both modes) turns them off and keeps the choice (`walkButtons`, on by default). `showWalk()` shows them only while the party can walk and the box is ticked; unticking it while one is held releases the arrow.
+- [x] The debug APK builds.
+- [ ] Not tested on a phone (only an x86_64 emulator was connected): untick in a dungeon's Escape menu, the buttons stay hidden after closing it and after a restart; tick again, they come back.
