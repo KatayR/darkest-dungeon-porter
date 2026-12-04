@@ -7,7 +7,7 @@
 #   $DD_BUILD/out/archive/{include,lib}/           libarchive + liblzma, static, for the app's mod import
 # SDL2 is only fetched (and patched) here; Gradle builds it with the app.
 # Needs: Android SDK with NDK 27.1.12297006 and CMake 3.22.1 + 4.1.2, git, curl, Python 3 (box64's
-# wrapper generator), Windows bsdtar for .deb files.
+# wrapper generator and extract-deb.py for the x86_64 runtime).
 set -euo pipefail
 
 DD_BUILD=${DD_BUILD:-/c/dd-build}
@@ -15,6 +15,7 @@ SDK=${ANDROID_SDK:-$(cygpath "$LOCALAPPDATA")/Android/Sdk}
 NDK=$SDK/ndk/27.1.12297006
 CMAKE_BIN=$SDK/cmake/4.1.2/bin
 PATCHES=$(cd "$(dirname "$0")/patches" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
 
 BOX64_COMMIT=d96343fbb          # same as the chroot build on the phone
 GL4ES_COMMIT=a025615b           # master after the Adreno highp fixes (PR #509)
@@ -75,14 +76,21 @@ cp "$DD_BUILD/src/libarchive/libarchive/archive.h" "$DD_BUILD/src/libarchive/lib
     "$DD_BUILD/out/archive/include/"
 cp "$DD_BUILD/build/libarchive/libarchive/libarchive.a" "$DD_BUILD/build/xz/liblzma.a" "$DD_BUILD/out/archive/lib/"
 
-# x86_64 C++ runtime for the game: box64 doesn't wrap libstdc++/libgcc_s on Android
+# x86_64 C++ runtime for the game: box64 doesn't wrap libstdc++/libgcc_s on Android.
+# Windows' tar cannot create the .deb's symlinks (libstdc++.so.6 links to libstdc++.so.6.0.30),
+# so extract-deb.py reads the package and writes the linked files' real contents instead.
+X64LIB="$DD_BUILD/build/x64lib"
+rm -rf "$X64LIB" && mkdir -p "$X64LIB"
 for pkg in libstdc++6 libgcc-s1; do
     deb="$DD_BUILD/build/${pkg}_amd64.deb"
     [ -s "$deb" ] || curl -sfLo "$deb" "$DEB/${pkg}_${DEB_VER}_amd64.deb"
-    rm -rf "$DD_BUILD/build/$pkg" && mkdir -p "$DD_BUILD/build/$pkg"
-    (cd "$DD_BUILD/build/$pkg" && /c/Windows/System32/tar.exe -xf "$deb" && /c/Windows/System32/tar.exe -xf data.tar.xz)
 done
-cp -L "$DD_BUILD/build/libstdc++6/usr/lib/x86_64-linux-gnu/libstdc++.so.6" \
-      "$DD_BUILD/build/libgcc-s1/lib/x86_64-linux-gnu/libgcc_s.so.1" "$DD_BUILD/out/assets/x64lib/"
+PYTHON=${PYTHON:-python}
+"$PYTHON" "$HERE/extract-deb.py" "$DD_BUILD/build/libstdc++6_amd64.deb" "$X64LIB" \
+    usr/lib/x86_64-linux-gnu/libstdc++.so.6
+"$PYTHON" "$HERE/extract-deb.py" "$DD_BUILD/build/libgcc-s1_amd64.deb" "$X64LIB" \
+    lib/x86_64-linux-gnu/libgcc_s.so.1
+cp "$X64LIB/usr/lib/x86_64-linux-gnu/libstdc++.so.6" "$X64LIB/lib/x86_64-linux-gnu/libgcc_s.so.1" \
+    "$DD_BUILD/out/assets/x64lib/"
 
 ls -la "$DD_BUILD/out/jniLibs/arm64-v8a" "$DD_BUILD/out/assets/x64lib"

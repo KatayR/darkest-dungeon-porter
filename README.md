@@ -45,7 +45,11 @@ Other devices may work. Reports are welcome.
    - DLCs can also be added later: **Game files** → **Add DLC**, then pick their installers.
    - The app unpacks only the game data and converts six shaders to OpenGL ES.
    - You can delete the installers or zip afterwards.
-4. Under **Display**, choose a resolution (4K, 1440p, 1080p, 900p, 720p or 540p) and a frame rate (60/30/20/15), then go back and tap **Play**. Lower settings save battery; resolutions above the screen's own are scaled down, so they look slightly sharper but cost much more GPU time.
+4. Under **Display**, choose a resolution and a frame rate (60/30/20/15), then go back and tap **Play**. Resolutions are a percentage (100%, 75% or 50%) of either **16:9**, the game's own shape, or **Screen**, the phone's own resolution and aspect ratio. 16:9 shows black bars on a screen that isn't 16:9. Screen uses a full-display render buffer, but the game normally adds its own 16:9 bars inside it. Lower settings save battery.
+
+   **Stretch image to fill screen** (off by default) stretches the original 16:9 layout across the display, with no aspect-ratio expansion or UI rearrangement. Leave it unchecked for the current black bars and correct proportions. Applies on the next launch, with either resolution type; folding/unfolding keeps the chosen behaviour.
+
+   On a foldable, folding or unfolding the phone changes the screen's size and shape. The game re-renders at the new size without restarting, keeping the same percentage and 16:9/Screen choice.
 
 ## Saves
 Saves are kept in the app's private storage, so uninstalling the app deletes them. **Save file** on the launch screen lists each campaign (hamlet name, week, play time, last save) and copies them out and back in:
@@ -112,7 +116,7 @@ The game's DRM-free build still tracks its achievements, and the app shows them:
 - The names and descriptions come from the game's files. GOG build 26186 has none, so there each shows the name the game uses inside.
 
 ## Known limitations
-- The frame rates are exact only on 60 Hz and 120 Hz screens. Each game frame stays up for a whole number of refreshes (the refresh rate divided by the chosen rate, rounded), so on a 90 Hz screen "60" gives 45 FPS. The refresh rate is read once, when the game starts. Only 60 Hz has been tested.
+- The frame rates are exact only on 60 Hz and 120 Hz screens. Each game frame stays up for a whole number of refreshes (the refresh rate divided by the chosen rate, rounded), so on a 90 Hz screen "60" gives 45 FPS. The refresh rate is read when the game starts and again when the screen changes. Only 60 Hz has been tested.
 - Stay in the app while it imports the game. Android may stop the app in the background; an unfinished import is thrown away, and the next one starts over.
 - Release builds are not debuggable, so the game's `dd.log` can't be read from them (see the notes under Building).
 
@@ -140,7 +144,7 @@ app process (Java + libddview.so)                     game process (libddhost.so
 The full development log, including measurements and dead ends, is in [`notes/todo.md`](notes/todo.md). Lessons learned are in [`notes/lessons.md`](notes/lessons.md). [`port/phone/`](port/phone) holds the first approach: a rooted phone with a Debian chroot and VirGL.
 
 ## Building
-The build scripts are tested on **Windows with Git Bash**. Linux and macOS hosts are untested, because the scripts call Windows tools such as `cygpath` and `tar.exe`.
+The build scripts are tested on **Windows with Git Bash**. Linux and macOS hosts are untested, because the scripts call Windows tools such as `cygpath`.
 
 **Needed:**
 - Android SDK with NDK 27.1.12297006, CMake 3.22.1 and 4.1.2;
