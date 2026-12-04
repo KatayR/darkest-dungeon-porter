@@ -38,8 +38,8 @@
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "ddview", __VA_ARGS__)
 
 static int listen_fd = -1, conn = -1, wake[2] = { -1, -1 };
-static int game_w, game_h;
-static int refreshes = 1;          // display refreshes per game frame
+static volatile int game_w, game_h;   // the game's render size (nativeSetResolution)
+static volatile int refreshes = 1;    // display refreshes per game frame
 static int since_shown;            // refreshes since a game frame was last shown
 static int since_swap;             // refreshes since anything was last swapped (a frame or a cursor move)
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -90,6 +90,7 @@ static int nbuf, buf_w, buf_h;
 static AHardwareBuffer *ahb[DD_BUFFERS];
 static EGLImageKHR img[DD_BUFFERS];
 static GLuint tex[DD_BUFFERS];
+static int generation;            // of the buffers in ahb/img/tex (DD_BUFFERS_MSG d)
 static int shown = -1;            // buffer on screen now
 static int held[DD_BUFFERS];      // presented while there was no window: released once one exists
 static int latest_held = -1;
@@ -165,6 +166,32 @@ static void import_buffer(int i) {
     LOG("buffer %d: %dx%d image %p", i, buf_w, buf_h, img[i]);
 }
 
+// drops the buffers of the previous generation (the game sends new ones after a resize); the game
+// resets its own buffer state, so no DD_RELEASE is sent for these
+static void destroy_buffers(void) {
+    for (int i = 0; i < nbuf; i++) {
+        if (tex[i]) {
+            glDeleteTextures(1, &tex[i]);
+            tex[i] = 0;
+        }
+        if (img[i]) {
+            if (destroyImage)
+                destroyImage(dpy, img[i]);
+            img[i] = 0;
+        }
+        if (ahb[i]) {
+            AHardwareBuffer_release(ahb[i]);
+            ahb[i] = NULL;
+        }
+    }
+    nbuf = 0;
+    pending = -1;
+    shown = -1;
+    latest_held = -1;
+    for (int i = 0; i < DD_BUFFERS; i++)
+        held[i] = 0;
+}
+
 static void apply_window(void) {
     pthread_mutex_lock(&lock);
     ANativeWindow *w = pending_window;
@@ -188,8 +215,11 @@ static void apply_window(void) {
 
 // draws texture t over the game-pixel rectangle (x, y, w, h); y grows downwards like the game's
 static void quad(GLuint t, float x, float y, float w, float h, int flip) {
-    float l = x / game_w * 2 - 1, r = (x + w) / game_w * 2 - 1;
-    float top = 1 - y / game_h * 2, bot = 1 - (y + h) / game_h * 2;
+    int gw = game_w, gh = game_h;
+    if (gw < 1 || gh < 1)
+        return;
+    float l = x / gw * 2 - 1, r = (x + w) / gw * 2 - 1;
+    float top = 1 - y / gh * 2, bot = 1 - (y + h) / gh * 2;
     // game frames come from a GL framebuffer (row 0 = bottom); the cursor bitmap is top-down
     float v0 = flip ? 1 : 0, v1 = flip ? 0 : 1;
     const float verts[] = { l, bot, 0, v0,  r, bot, 1, v0,  l, top, 0, v1,  r, top, 1, v1 };
@@ -202,6 +232,8 @@ static void quad(GLuint t, float x, float y, float w, float h, int flip) {
 }
 
 static void draw(int i) {
+    if (game_w < 1 || game_h < 1)
+        return;
     int ww = ANativeWindow_getWidth(window), wh = ANativeWindow_getHeight(window);
     glViewport(0, 0, ww, wh);
     glDisable(GL_BLEND);
@@ -233,15 +265,16 @@ static void present(int i) {
     draw(i);
     since_shown = 0;
     int done = dd_fence_make(dpy, glFlush);   // the buffers released below have been read once it signals
+    int gen = generation;
     for (int j = 0; j < nbuf; j++)
         if (held[j] && j != i) {
             held[j] = 0;
-            send_fenced(DD_RELEASE, j, 0, 0, done);
+            send_fenced(DD_RELEASE, j, gen, 0, done);
         }
     held[i] = 0;
     latest_held = -1;
     if (shown >= 0 && shown != i)
-        send_fenced(DD_RELEASE, shown, 0, 0, done);
+        send_fenced(DD_RELEASE, shown, gen, 0, done);
     if (done >= 0)
         close(done);
     shown = i;
@@ -340,6 +373,8 @@ static void handle(int fd) {
     }
     switch (m.type) {
     case DD_BUFFERS_MSG:
+        destroy_buffers();
+        generation = m.d;
         nbuf = m.a < DD_BUFFERS ? m.a : DD_BUFFERS;
         buf_w = m.b;
         buf_h = m.c;
@@ -347,13 +382,15 @@ static void handle(int fd) {
             AHardwareBuffer_recvHandleFromUnixSocket(fd, &ahb[i]);
             import_buffer(i);
         }
+        since_shown = refreshes;   // the first frame of the new size is due at once
+        LOG("buffers %d: %dx%d, generation %d", nbuf, buf_w, buf_h, generation);
         break;
     case DD_PRESENT:
         dd_fence_wait(dpy, fence);   // everything drawn from here on waits for the game's copy
-        if (m.a < 0 || m.a >= nbuf)
-            break;
+        if (m.a < 0 || m.a >= nbuf || m.b != generation)
+            break;                   // a frame from before a resize
         if (pending >= 0)
-            send_msg(DD_RELEASE, pending, 0);   // newer frame came first: never drawn, nothing reads it
+            send_fenced(DD_RELEASE, pending, generation, 0, -1);   // newer frame came first: never drawn, nothing reads it
         pending = m.a;                          // drawn at the end of this render pass
         pending_at = now_ms();
         break;
@@ -511,6 +548,29 @@ Java_org_ddport_darkest_DDActivity_nativeStart(JNIEnv *env, jclass cls, jobject 
     pthread_create(&t, NULL, render_thread, NULL);
     pthread_create(&t, NULL, vsync_thread, NULL);
     return 0;
+}
+
+// the game's size changed (a fold/unfold or a display change): the game is told, and it sends new
+// buffers once it has resized; until then the old ones keep being shown, stretched to the window
+JNIEXPORT void JNICALL
+Java_org_ddport_darkest_DDActivity_nativeSetResolution(JNIEnv *env, jclass cls, jint w, jint h, jint r) {
+    (void)env; (void)cls;
+    if (w < 2 || h < 2)
+        return;
+    int per_frame = r > 1 ? r : 1;
+    pthread_mutex_lock(&lock);
+    game_w = w;
+    game_h = h;
+    refreshes = per_frame;
+    if (cursor_x >= w)
+        cursor_x = w - 1;
+    if (cursor_y >= h)
+        cursor_y = h - 1;
+    n_clicks = 0;   // old click heights are in the old game pixels
+    pthread_mutex_unlock(&lock);
+    send_fenced(DD_SURFACE, w, h, per_frame, -1);
+    write(wake[1], "m", 1);   // redraw the last frame with the new geometry
+    LOG("resolution %dx%d, %d refreshes per frame", w, h, per_frame);
 }
 
 JNIEXPORT void JNICALL
