@@ -51,6 +51,11 @@ Other devices may work. Reports are welcome.
 
    On a foldable, folding or unfolding the phone changes the screen's size and shape. The game re-renders at the new size without restarting, keeping the same percentage and 16:9/Screen choice.
 
+## Background pause
+Switching away from the app or locking the phone mutes game audio and pauses the game loop at its next event poll or frame swap. Returning to the resumed app with a display surface automatically resumes the same in-memory session. The game-facing SDL clock excludes paused time to avoid a large time jump on return.
+
+This is **not an emulator save state**: worker threads may finish ongoing work, and no process snapshot or forced campaign save is written. Closing the app, force-stopping it, or Android killing it loses the in-memory session; the next launch uses the game's normal saved progress.
+
 ## Saves
 Saves are kept in the app's private storage, so uninstalling the app deletes them. **Save file** on the launch screen lists each campaign (hamlet name, week, play time, last save) and copies them out and back in:
 - **Export** writes them to a zip, wherever you pick (e.g. `Download/`). Keep it before uninstalling the app, or use it to move your saves to another phone.

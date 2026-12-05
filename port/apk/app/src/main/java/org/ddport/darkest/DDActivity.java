@@ -195,6 +195,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
     private static native int nativeStart(DDActivity activity, String socketName, int width, int height,
                                           int frameRefreshes);
     private static native void nativeSetResolution(int width, int height, int frameRefreshes);
+    private static native void nativeSetPaused(boolean paused);
     private static native void nativeSetSurface(Object surface);
     private static native void nativeMoveCursor(float dx, float dy);
     private static native void nativeSetCursor(float x, float y);
@@ -218,6 +219,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
     private int lastRootW, lastRootH;               // its last laid-out size
     private int lastRefreshes;                      // the last display refreshes per frame sent
     private boolean gameStarted;                    // nativeStart succeeded: a resize can be sent
+    private boolean activityResumed;
     private GameView view;
     private boolean textInput;  // the game wants text: the keyboard is up
     private float lastClickY, lowestClickY;   // when the game asked for text, 0 (top) to 1 (see panAboveKeyboard)
@@ -1119,6 +1121,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
             return;
         }
         gameStarted = true;
+        nativeSetPaused(!activityResumed);
         lastRootW = layout.getWidth();
         lastRootH = layout.getHeight();
         lastRefreshes = refreshes;
@@ -1244,6 +1247,26 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Exception e) {
             Log.e(TAG, "cannot start the game", e);
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        if (gameStarted)
+            nativeSetPaused(false);
+    }
+
+    @Override
+    protected void onPause() {
+        activityResumed = false;
+        if (gameStarted) {
+            holdShift(false);
+            holdWalk(0);
+            releaseMouse();
+            nativeSetPaused(true);
+        }
+        super.onPause();
     }
 
     @Override

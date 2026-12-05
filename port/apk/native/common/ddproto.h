@@ -44,6 +44,9 @@ enum {
                       // doesn't
     DD_ACHIEVEMENT,   // a=length; followed by one packet of `a` bytes: the id of an achievement the game
                       // reports as completed (no NUL). Loading a campaign reports all it has done.
+    // app -> game (appended so existing message numbers stay unchanged)
+    DD_PAUSE,         // a=1 activity paused or no display surface / 0 resumed with a surface.
+                      // Applied by the reader immediately: mute audio, gate the game loop and SDL clock.
 };
 
 typedef struct {

@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include "../common/ddfence.h"
 #include "../common/ddproto.h"
+#include "../common/ddpause.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "ddview", __VA_ARGS__)
 
@@ -46,6 +47,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *pending_window;   // set by the UI thread, picked up by the render thread
 static int window_changed;
 static int pad;                    // a game controller is connected (DD_PAD)
+static int activity_paused = 1, surface_ready;   // guarded by lock; both must allow the game to run
 
 // cursor: position in game pixels, owned here (see file comment)
 static float cursor_x, cursor_y;
@@ -76,6 +78,14 @@ static void send_fenced(int type, int a, int b, int c, int fence_fd) {
 
 static void send_msg(int type, int a, int b) {
     send_fenced(type, a, b, 0, -1);
+}
+
+// Called with lock held so lifecycle changes cannot overtake the initial state on connection.
+static void send_pause_locked(void) {
+    if (conn >= 0) {
+        dd_msg m = { DD_PAUSE, dd_pause_required(activity_paused, surface_ready), 0, 0, 0 };
+        dd_send(conn, &m, -1);
+    }
 }
 
 // ---- GL ----
@@ -211,6 +221,10 @@ static void apply_window(void) {
         eglMakeCurrent(dpy, win_surf, win_surf, ctx);
         LOG("window %dx%d", ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
     }
+    pthread_mutex_lock(&lock);
+    surface_ready = window && win_surf != EGL_NO_SURFACE;
+    send_pause_locked();
+    pthread_mutex_unlock(&lock);
 }
 
 // draws texture t over the game-pixel rectangle (x, y, w, h); y grows downwards like the game's
@@ -490,6 +504,9 @@ static void *render_thread(void *arg) {
                 send_fenced(DD_SURFACE, game_w, game_h, refreshes, -1);
                 send_msg(DD_MOUSE_MOVE, (int)cursor_x, (int)cursor_y);   // where the drawn cursor starts
                 send_msg(DD_FOCUS, window != NULL, 0);
+                pthread_mutex_lock(&lock);
+                send_pause_locked();
+                pthread_mutex_unlock(&lock);
                 if (has_pad)
                     send_msg(DD_PAD, 1, 0);
             }
@@ -571,6 +588,15 @@ Java_org_ddport_darkest_DDActivity_nativeSetResolution(JNIEnv *env, jclass cls, 
     send_fenced(DD_SURFACE, w, h, per_frame, -1);
     write(wake[1], "m", 1);   // redraw the last frame with the new geometry
     LOG("resolution %dx%d, %d refreshes per frame", w, h, per_frame);
+}
+
+JNIEXPORT void JNICALL
+Java_org_ddport_darkest_DDActivity_nativeSetPaused(JNIEnv *env, jclass cls, jboolean paused) {
+    (void)env; (void)cls;
+    pthread_mutex_lock(&lock);
+    activity_paused = paused;
+    send_pause_locked();
+    pthread_mutex_unlock(&lock);
 }
 
 JNIEXPORT void JNICALL

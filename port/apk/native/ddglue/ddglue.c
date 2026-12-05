@@ -53,6 +53,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "../common/ddcanvas.h"
+#include "../common/ddpause.h"
 #include "gl4esinit.h"
 #include "../common/ddfence.h"
 #include "../common/ddproto.h"
@@ -95,11 +96,63 @@ static int resize_pending;
 static int generation = 1;  // of the shared buffers; the app echoes it in DD_RELEASE
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static int game_paused = 1;   // initial lifecycle state arrives with the surface size
+static dd_pause_clock game_clock;
+static uint64_t clock_origin;
+static int clock_started;
+static void (*pause_audio)(int);
 static int buffer_free[DD_BUFFERS];
 static int buffer_fence[DD_BUFFERS] = { -1, -1, -1 };   // from DD_RELEASE: the app's GPU is done reading
 #define INPUT_MAX 256
 static dd_msg input[INPUT_MAX];   // ring buffer of input messages not yet turned into events
 static int in_head, in_len;
+
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+
+static uint64_t game_time_locked(void) {
+    uint64_t now = dd_pause_time(&game_clock, monotonic_ns());
+    if (!clock_started) {
+        clock_origin = now;
+        clock_started = 1;
+    }
+    return now;
+}
+
+// Keep the game from treating time spent in the background as one enormous frame on return.
+// Both SDL timer APIs use the same virtual clock; real waits and audio callbacks remain live.
+Uint64 SDL_GetPerformanceFrequency(void) {
+    return 1000000000ULL;
+}
+
+Uint64 SDL_GetPerformanceCounter(void) {
+    pthread_mutex_lock(&lock);
+    uint64_t now = game_time_locked();
+    pthread_mutex_unlock(&lock);
+    return now;
+}
+
+Uint64 SDL_GetTicks64(void) {
+    pthread_mutex_lock(&lock);
+    uint64_t now = game_time_locked();
+    uint64_t ticks = (now - clock_origin) / 1000000ULL;
+    pthread_mutex_unlock(&lock);
+    return ticks;
+}
+
+Uint32 SDL_GetTicks(void) {
+    return (Uint32)SDL_GetTicks64();
+}
+
+static void wait_game_active(void) {
+    pthread_mutex_lock(&lock);
+    while (game_paused)
+        pthread_cond_wait(&changed, &lock);
+    pthread_mutex_unlock(&lock);
+}
 // pressed after each typed character (see the file comment): a key no keyboard has, so no game
 // hotkey reacts to it, with a printable keycode, so text fields insert the character
 #define TEXT_KEY     SDL_SCANCODE_INTERNATIONAL1
@@ -117,6 +170,16 @@ static void *reader(void *arg) {
     while (dd_recv(sock, &m, &fence) == sizeof m) {
         pthread_mutex_lock(&lock);
         switch (m.type) {
+        case DD_PAUSE: {
+            int paused = !!m.a;
+            dd_pause_set(&game_clock, paused, monotonic_ns());
+            if (pause_audio)
+                pause_audio(paused);
+            if (game_paused != paused)
+                LOG("game loop and audio %s (in-memory session)", paused ? "paused" : "resumed");
+            game_paused = paused;
+            break;
+        }
         case DD_SURFACE:
             if (!width) {   // the first one, before the GL context: the size everything starts at
                 width = m.a;
@@ -172,6 +235,9 @@ static void connect_app(void) {
         abort();
     }
     sock = atoi(fd);
+    pause_audio = dlsym(RTLD_DEFAULT, "ddaudio_set_paused");
+    if (!pause_audio)
+        LOG("background audio control unavailable: %s", dlerror());
     pthread_t t;
     pthread_create(&t, NULL, reader, NULL);
     pthread_mutex_lock(&lock);
@@ -1312,6 +1378,7 @@ int SDL_GL_GetSwapInterval(void) {
 
 void SDL_GL_SwapWindow(SDL_Window *window) {
     (void)window;
+    wait_game_active();
     check_game_state();
     if (bench)
         bench_screen();
@@ -1320,6 +1387,8 @@ void SDL_GL_SwapWindow(SDL_Window *window) {
     int i = 0, need = DD_BUFFERS - 1;
     pthread_mutex_lock(&lock);
     for (;;) {
+        while (game_paused)
+            pthread_cond_wait(&changed, &lock);
         int nfree = 0;
         for (int j = 0; j < DD_BUFFERS; j++)
             if (buffer_free[j]) {
@@ -1673,6 +1742,7 @@ static int next_for_game(SDL_Event *ev) {
 
 int SDL_PollEvent(SDL_Event *ev) {
     connect_app();
+    wait_game_active();
     if (!ev) {
         if (held < 0 && q_len > 0)
             return 1;
