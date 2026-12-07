@@ -106,7 +106,7 @@ In both modes:
 - **Back** opens the game's Escape menu.
 - **Shift** (selling trinkets): while the trinket inventory or the Provision screen is open, a Shift button shows at the left edge, two-thirds of the way down. Tap it to hold Shift (it turns amber), then tap a trinket to sell it. Shift is let go when they close.
 - **Pinch** anywhere in the game: zoom in (two fingers spreading apart) shows the Shift button, zoom out hides it.
-- **Walking**: in a dungeon outside battle, ◀ and ▶ buttons show at the left and right edges. Hold one to walk the party that way.
+- **Walking**: in a dungeon outside battle, ◀ and ▶ buttons show at the left and right edges. Hold one to walk the party that way. To hide them, untick **Walk buttons** on the Controls card.
 - **Four fingers held for two seconds** collect the logs (device details, the app's logcat and the game's `dd.log`) into one text file and open the share sheet, to send them with a bug report by mail (addressed to the developer already), chat or anything else.
 
 A **game controller** (Bluetooth or USB) works as on PC, with the game's own button prompts. It can be connected or disconnected at any time. Rumble isn't supported. Tested with an Xbox Wireless Controller.

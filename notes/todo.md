@@ -1655,6 +1655,12 @@ Asked for: an "Achievement unlocked" pop-up drawn by the app at the moment of un
 - [ ] Not tested on a phone: the A34 has the debug build installed, but no game imported yet. The Achievements button was then moved to 32 dp from the top and right edges (it was 16), on request.
 - [x] Released as 0.7.0 (versionCode 20, tag on `13cd071`), on request before any phone test. Signed with the upload key (`963301da…3196934`, checked with `apksigner`), with `get-steam-game.bat`, `get-saves.bat` and `get-steam-mods.bat`; the downloaded APK matches the signed one.
 
+  ## Hiding the walk buttons (2026-11-30)
+A player asked for a way to hide the ◀ ▶ walk buttons. A **Walk buttons** checkbox at the bottom of the Controls card (both modes) turns them off and keeps the choice (`walkButtons`, on by default). `showWalk()` shows them only while the party can walk and the box is ticked; unticking it while one is held releases the arrow.
+- [x] The debug APK builds.
+- [x] Tested on the A34 by the owner (debug build): unticked in a dungeon's Escape menu, the buttons stay hidden after closing it and after a restart; ticked again, they come back.
+- [x] Released as 0.7.1 (versionCode 21, tag on `6157088`), with the Box64 of 0.7.0 (`d96343fbb`). Signed with the upload key (`963301da…3196934`, checked with `apksigner`), with `get-steam-game.bat`, `get-saves.bat` and `get-steam-mods.bat`.
+
 ## Background audio and automatic in-memory resume (2026-12-05)
 - **Reported/requested:** audio continues while the app is in the background; pause gameplay and automatically restore it on return, ideally also after closing the app.
 - **Implemented scope:** automatic in-memory pause/resume, not a durable emulator-style snapshot. `DDActivity.onPause/onResume` sends lifecycle state; ddview combines that with actual display-surface readiness and sends a new `DD_PAUSE` message. Initial connection sends the latest effective state; surface restoration cannot override a paused activity.
@@ -1685,3 +1691,4 @@ Asked for: an "Achievement unlocked" pop-up drawn by the app at the moment of un
 - **Build fix:** `build-natives.sh` no longer unpacks the Debian `.deb` with Windows tar, which cannot create the packages' symlinks (`libstdc++.so.6` -> `libstdc++.so.6.0.30`, "Invalid argument"). `port/apk/extract-deb.py` reads the ar archive and data.tar.xz itself and writes the linked files' real contents; both runtime files are now produced.
 - **Built:** `build-natives.sh` completes cleanly (Box64, gl4es, xz, libarchive, x64 runtime) and `build-apk.sh` produced a debug APK (8.3 MB, debug-signed, 0.7.0/20) at `$DD_BUILD/gradle/app/outputs/apk/debug/app-debug.apk`, copied to `Downloads\darkest-dungeon-porter-0.7.0-debug.apk`.
 - **Foldable phone test:** start on the cover, unfold/fold during play; check the game redraws at the new size, the cursor still lands under the finger, the bars/edges are black, and both 16:9 and Screen options look right. If the game ignores the resize events, it will keep drawing at the old size until restarted; note the log lines (`ddview`: "resolution ...", `ddglue`: "resized to ...").
+
