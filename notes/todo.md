@@ -1659,3 +1659,4 @@ Asked for: an "Achievement unlocked" pop-up drawn by the app at the moment of un
 A player asked for a way to hide the ◀ ▶ walk buttons. A **Walk buttons** checkbox at the bottom of the Controls card (both modes) turns them off and keeps the choice (`walkButtons`, on by default). `showWalk()` shows them only while the party can walk and the box is ticked; unticking it while one is held releases the arrow.
 - [x] The debug APK builds.
 - [x] Tested on the A34 by the owner (debug build): unticked in a dungeon's Escape menu, the buttons stay hidden after closing it and after a restart; ticked again, they come back.
+- [x] Released as 0.7.1 (versionCode 21, tag on `6157088`), with the Box64 of 0.7.0 (`d96343fbb`). Signed with the upload key (`963301da…3196934`, checked with `apksigner`), with `get-steam-game.bat`, `get-saves.bat` and `get-steam-mods.bat`.
