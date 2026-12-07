@@ -52,6 +52,8 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/ddcanvas.h"
+#include "../common/ddpause.h"
 #include "gl4esinit.h"
 #include "../common/ddfence.h"
 #include "../common/ddproto.h"
@@ -86,15 +88,71 @@ static void init_real(void) {
 }
 
 // ---- connection to the app ----
-static int sock = -1, width, height;
-static int refreshes = 1;   // display refreshes per game frame (DD_SURFACE c)
+static int sock = -1;
+static volatile int width, height;
+static volatile int refreshes = 1;   // display refreshes per game frame (DD_SURFACE c)
+static int pending_w, pending_h, pending_refreshes;   // a DD_SURFACE not applied yet (see next_event)
+static int resize_pending;
+static int generation = 1;  // of the shared buffers; the app echoes it in DD_RELEASE
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static int game_paused = 1;   // initial lifecycle state arrives with the surface size
+static dd_pause_clock game_clock;
+static uint64_t clock_origin;
+static int clock_started;
+static void (*pause_audio)(int);
 static int buffer_free[DD_BUFFERS];
 static int buffer_fence[DD_BUFFERS] = { -1, -1, -1 };   // from DD_RELEASE: the app's GPU is done reading
 #define INPUT_MAX 256
 static dd_msg input[INPUT_MAX];   // ring buffer of input messages not yet turned into events
 static int in_head, in_len;
+
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+
+static uint64_t game_time_locked(void) {
+    uint64_t now = dd_pause_time(&game_clock, monotonic_ns());
+    if (!clock_started) {
+        clock_origin = now;
+        clock_started = 1;
+    }
+    return now;
+}
+
+// Keep the game from treating time spent in the background as one enormous frame on return.
+// Both SDL timer APIs use the same virtual clock; real waits and audio callbacks remain live.
+Uint64 SDL_GetPerformanceFrequency(void) {
+    return 1000000000ULL;
+}
+
+Uint64 SDL_GetPerformanceCounter(void) {
+    pthread_mutex_lock(&lock);
+    uint64_t now = game_time_locked();
+    pthread_mutex_unlock(&lock);
+    return now;
+}
+
+Uint64 SDL_GetTicks64(void) {
+    pthread_mutex_lock(&lock);
+    uint64_t now = game_time_locked();
+    uint64_t ticks = (now - clock_origin) / 1000000ULL;
+    pthread_mutex_unlock(&lock);
+    return ticks;
+}
+
+Uint32 SDL_GetTicks(void) {
+    return (Uint32)SDL_GetTicks64();
+}
+
+static void wait_game_active(void) {
+    pthread_mutex_lock(&lock);
+    while (game_paused)
+        pthread_cond_wait(&changed, &lock);
+    pthread_mutex_unlock(&lock);
+}
 // pressed after each typed character (see the file comment): a key no keyboard has, so no game
 // hotkey reacts to it, with a printable keycode, so text fields insert the character
 #define TEXT_KEY     SDL_SCANCODE_INTERNATIONAL1
@@ -112,13 +170,33 @@ static void *reader(void *arg) {
     while (dd_recv(sock, &m, &fence) == sizeof m) {
         pthread_mutex_lock(&lock);
         switch (m.type) {
+        case DD_PAUSE: {
+            int paused = !!m.a;
+            dd_pause_set(&game_clock, paused, monotonic_ns());
+            if (pause_audio)
+                pause_audio(paused);
+            if (game_paused != paused)
+                LOG("game loop and audio %s (in-memory session)", paused ? "paused" : "resumed");
+            game_paused = paused;
+            break;
+        }
         case DD_SURFACE:
-            width = m.a;
-            height = m.b;
-            refreshes = m.c > 1 ? m.c : 1;
+            if (!width) {   // the first one, before the GL context: the size everything starts at
+                width = m.a;
+                height = m.b;
+                refreshes = m.c > 1 ? m.c : 1;
+            } else {
+                // applied at the next event poll, on the game's GL thread (see next_event)
+                // Always keep the latest request: folding back can cancel a queued resize.
+                pending_w = m.a;
+                pending_h = m.b;
+                pending_refreshes = m.c > 1 ? m.c : 1;
+                resize_pending = 1;
+            }
             break;
         case DD_RELEASE:
-            if (m.a >= 0 && m.a < DD_BUFFERS) {
+            // a release from the buffers before a resize must not free a buffer of the new ones
+            if (m.a >= 0 && m.a < DD_BUFFERS && m.b == generation) {
                 buffer_free[m.a] = 1;
                 if (buffer_fence[m.a] >= 0)
                     close(buffer_fence[m.a]);
@@ -157,6 +235,9 @@ static void connect_app(void) {
         abort();
     }
     sock = atoi(fd);
+    pause_audio = dlsym(RTLD_DEFAULT, "ddaudio_set_paused");
+    if (!pause_audio)
+        LOG("background audio control unavailable: %s", dlerror());
     pthread_t t;
     pthread_create(&t, NULL, reader, NULL);
     pthread_mutex_lock(&lock);
@@ -541,6 +622,77 @@ static int page_prot(uintptr_t addr) {
     return prot;
 }
 
+// The engine caches display size, canvas-to-display mapping and its default viewport at start.
+// SDL resize events alone don't refresh these; shrinking only the EGL surface clips the old frame.
+static float *game_canvas, *game_display;
+static int *game_viewport;
+static int stretch_image, canvas_mapping_ready;
+
+static void update_game_canvas(void) {
+    if (!game_canvas || !game_display || !game_viewport)
+        return;
+    game_display[0] = width;
+    game_display[1] = height;
+    game_viewport[0] = game_viewport[1] = 0;
+    game_viewport[2] = width;
+    game_viewport[3] = height;
+    if (!dd_canvas_resize(game_canvas, width, height, stretch_image)) {
+        canvas_mapping_ready = 0;
+        LOG("engine display resized; canvas not initialised or unexpected logical size %.1fx%.1f",
+            game_canvas[4], game_canvas[5]);
+        return;
+    }
+    canvas_mapping_ready = 1;
+    LOG("engine canvas: display %dx%d, position %.1f,%.1f, scale %.4f,%.4f (logical 1920x1080)",
+        width, height, game_canvas[0], game_canvas[1], game_canvas[2], game_canvas[3]);
+}
+
+// Verify RIP-relative instructions that expose the layout, not just symbol names. Offsets and
+// addresses may differ between builds; an unfamiliar layout is left untouched.
+static int game_reference(const unsigned char *f, const Elf64_Shdr *text, Elf64_Addr instruction,
+                          const unsigned char *prefix, size_t n, Elf64_Addr target) {
+    if (!text || instruction < text->sh_addr || n + 4 > text->sh_size
+            || instruction - text->sh_addr > text->sh_size - n - 4)
+        return 0;
+    const unsigned char *p = f + text->sh_offset + instruction - text->sh_addr;
+    int32_t displacement;
+    memcpy(&displacement, p + n, 4);
+    return !memcmp(p, prefix, n) && instruction + n + 4 + displacement == target;
+}
+
+static int game_writable(Elf64_Addr address, size_t size) {
+    if (!address)
+        return 0;
+    int first = page_prot(address), last = page_prot(address + size - 1);
+    return first >= 0 && last >= 0 && (first & PROT_WRITE) && (last & PROT_WRITE);
+}
+
+static void find_canvas_state(const unsigned char *f, const Elf64_Shdr *text, Elf64_Addr canvas,
+                              Elf64_Addr display, Elf64_Addr viewport, Elf64_Addr set_canvas,
+                              Elf64_Addr get_display, Elf64_Addr default_viewport) {
+    static const unsigned char position[] = { 0xf2,0x0f,0x11,0x05 };
+    static const unsigned char logical[] = { 0x48,0x89,0x05 };
+    static const unsigned char scale[] = { 0x0f,0x13,0x05 };
+    static const unsigned char size_load[] = { 0xf3,0x0f,0x10,0x05 };
+    static const unsigned char viewport_load[] = { 0x66,0x0f,0x6f,0x05 };
+    if (!set_canvas || !get_display || !default_viewport
+            || !game_writable(canvas, 24) || !game_writable(display, 16) || !game_writable(viewport, 16)
+            || !game_reference(f, text, set_canvas + 4, position, sizeof position, canvas)
+            || !game_reference(f, text, set_canvas + 15, logical, sizeof logical, canvas + 16)
+            || !game_reference(f, text, set_canvas + 34, scale, sizeof scale, canvas + 8)
+            || !game_reference(f, text, get_display, size_load, sizeof size_load, display)
+            || !game_reference(f, text, default_viewport, viewport_load, sizeof viewport_load, viewport)) {
+        LOG("engine canvas resize unavailable: unrecognised cached display/canvas/viewport layout");
+        return;
+    }
+    game_canvas = (float *)canvas;
+    game_display = (float *)display;
+    game_viewport = (int *)viewport;
+    const char *stretch = getenv("DD_STRETCH_IMAGE");
+    stretch_image = stretch && !strcmp(stretch, "1");
+    LOG("engine canvas resize: cached display, canvas and default viewport recognised");
+}
+
 // points DefaultUserServices' HasAchievement slot at SDL_SetHint@plt, after checking that the slot and
 // the function in it are this build's "no" (xor %eax,%eax; ret)
 static void hook_achievements(Elf64_Addr vtable, Elf64_Addr has, Elf64_Addr services, Elf64_Addr hint_stub) {
@@ -591,6 +743,10 @@ SDL_bool SDL_SetHint(const char *name, const char *value) {
 // finds TownDisplay::s_Instance, Raid::s_Instance, LoadingScreen::s_Instance and the screens' s_Instance
 // in the game binary's symbols and reads the offsets above from the game's code; hooks the achievements
 static void find_game_state(void) {
+    static int looked;
+    if (looked)
+        return;
+    looked = 1;
     const char *base = getenv("DD_BASE_PATH");
     char path[1024];
     snprintf(path, sizeof path, "%sdarkest.bin.x86_64", base ? base : "./");
@@ -620,6 +776,7 @@ static void find_game_state(void) {
             text = &sh[i];
     Elf64_Addr past_start = 0, to_string = 0, dialog_instance = 0, in_queue = 0, push_entry = 0, done_loading = 0,
                to_hamlet = 0;
+    Elf64_Addr canvas = 0, display = 0, viewport = 0, set_canvas = 0, get_display = 0, default_viewport = 0;
     Elf64_Addr instance = 0, visible = 0, provisions_visible = 0, active = 0, raid_instance = 0, in_battle = 0, battle_state = 0,
                loading_instance = 0, loading_active = 0, menu_active = 0, child_page = 0, services_vtable = 0,
                has_achievement = 0, services = 0;
@@ -636,6 +793,18 @@ static void find_game_state(void) {
         const char *names = (const char *)f + sh[symtab->sh_link].sh_offset;
         for (size_t i = 0; i < symtab->sh_size / sizeof *sym; i++) {
             const char *s = names + sym[i].st_name;
+            if (!strcmp(s, "_Z15plinthSetCanvasRK4vec2S1_S1_"))
+                set_canvas = sym[i].st_value;
+            else if (!strcmp(s, "_Z20plinthGetDisplaySizeRfS_"))
+                get_display = sym[i].st_value;
+            else if (!strcmp(s, "_Z20SetToDefaultViewportv"))
+                default_viewport = sym[i].st_value;
+            else if (!strcmp(s, "glstate") && sym[i].st_size >= 16)
+                viewport = sym[i].st_value;
+            else if (!strcmp(s, "_ZL8s_Canvas") && sym[i].st_size == 24)
+                canvas = sym[i].st_value;
+            else if (!strcmp(s, "_ZL12s_WindowInfo") && sym[i].st_size == 16)
+                display = sym[i].st_value;
             for (size_t k = 0; k < sizeof screens / sizeof *screens; k++)
                 if (!strcmp(s, screen_names[k]))
                     screen_instance[k] = sym[i].st_value;
@@ -819,6 +988,8 @@ static void find_game_state(void) {
     }
     hook_achievements(services_vtable, has_achievement, services,
                       plt_stub(f, sh, eh->e_shnum, section_names, "SDL_SetHint"));
+    if (eh->e_type == ET_EXEC && eh->e_machine == EM_X86_64)
+        find_canvas_state(f, text, canvas, display, viewport, set_canvas, get_display, default_viewport);
     munmap((void *)f, st.st_size);
 }
 
@@ -837,6 +1008,10 @@ static void check_game_state(void) {
         looked = 1;
         find_game_state();
     }
+    // At the first swap Darkest::Start has initialised the normal logical canvas. Change only
+    // its physical mapping, including display-to-canvas input conversion; never the UI layout.
+    if (stretch_image && !canvas_mapping_ready)
+        update_game_canvas();
     if (town_display) {
         char *town = *town_display;
         int now = town && (panel_open(town, trinkets_state) || panel_open(town, provisions_state));
@@ -937,15 +1112,23 @@ static void bench_screen(void) {
 
 // ---- GL ----
 static EGLDisplay dpy = EGL_NO_DISPLAY;
+static EGLConfig config;
 static EGLContext ctx = EGL_NO_CONTEXT;
 static EGLSurface pbuf = EGL_NO_SURFACE;
 static GLuint tex[DD_BUFFERS];
+static AHardwareBuffer *ahb[DD_BUFFERS];
+static EGLImageKHR img[DD_BUFFERS];
+static PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_client_buffer;
+static PFNEGLCREATEIMAGEKHRPROC create_image;
+static PFNEGLDESTROYIMAGEKHRPROC destroy_image;
+static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC target_texture;
 static struct {   // raw GLES (libGLESv2), not gl4es's same-named desktop-GL functions
     void (*GetIntegerv)(GLenum, GLint *);
     void (*ActiveTexture)(GLenum);
     void (*BindTexture)(GLenum, GLuint);
     void (*BindFramebuffer)(GLenum, GLuint);
     void (*GenTextures)(GLsizei, GLuint *);
+    void (*DeleteTextures)(GLsizei, const GLuint *);
     void (*TexParameteri)(GLenum, GLenum, GLint);
     void (*CopyTexSubImage2D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
     void (*Flush)(void);
@@ -963,11 +1146,26 @@ static void main_fb_size(int *w, int *h) {
     *h = height;
 }
 
-static void create_buffers(void) {
-    PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC client_buffer = (void *)eglGetProcAddress("eglGetNativeClientBufferANDROID");
-    PFNEGLCREATEIMAGEKHRPROC create_image = (void *)eglGetProcAddress("eglCreateImageKHR");
-    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC target_texture = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
-    AHardwareBuffer *ahb[DD_BUFFERS];
+// drops the buffers of the previous size (the app drops its own on DD_BUFFERS_MSG)
+static void destroy_buffers(void) {
+    for (int i = 0; i < DD_BUFFERS; i++) {
+        if (tex[i]) {
+            gles.DeleteTextures(1, &tex[i]);
+            tex[i] = 0;
+        }
+        if (img[i]) {
+            if (destroy_image)
+                destroy_image(dpy, img[i]);
+            img[i] = 0;
+        }
+        if (ahb[i]) {
+            AHardwareBuffer_release(ahb[i]);
+            ahb[i] = NULL;
+        }
+    }
+}
+
+static void create_buffers(int gen) {
     AHardwareBuffer_Desc desc = {
         .width = width, .height = height, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
         .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT,
@@ -981,18 +1179,104 @@ static void create_buffers(void) {
             abort();
         }
         const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
-        EGLImageKHR img = create_image(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client_buffer(ahb[i]), attrs);
+        img[i] = create_image(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, get_client_buffer(ahb[i]), attrs);
         gles.BindTexture(GL_TEXTURE_2D, tex[i]);
         gles.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gles.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        target_texture(GL_TEXTURE_2D, img);
+        target_texture(GL_TEXTURE_2D, img[i]);
         buffer_free[i] = 1;
     }
     gles.BindTexture(GL_TEXTURE_2D, old);
-    send_msg(DD_BUFFERS_MSG, DD_BUFFERS, width, height, 0);
+    send_msg(DD_BUFFERS_MSG, DD_BUFFERS, width, height, gen);
     for (int i = 0; i < DD_BUFFERS; i++)
         AHardwareBuffer_sendHandleToUnixSocket(ahb[i], sock);
-    LOG("%d shared %dx%d buffers sent to the app", DD_BUFFERS, width, height);
+    LOG("%d shared %dx%d buffers (generation %d) sent to the app", DD_BUFFERS, width, height, gen);
+}
+
+// makes a pbuffer of w x h current; 0 if the driver refuses it
+static int make_pbuffer(int w, int h) {
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (pbuf != EGL_NO_SURFACE) {
+        eglDestroySurface(dpy, pbuf);
+        pbuf = EGL_NO_SURFACE;
+    }
+    const EGLint pattrs[] = { EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE };
+    pbuf = eglCreatePbufferSurface(dpy, config, pattrs);
+    return pbuf != EGL_NO_SURFACE && eglMakeCurrent(dpy, pbuf, pbuf, ctx);
+}
+
+// the game thread's resize: a new pbuffer and new shared buffers, then the game gets a resize event.
+// 1 if the buffers were recreated, so the game should get the event; 0 if only the rate changed.
+static int resize_gl(int w, int h, int r) {
+    int old_w = width, old_h = height;
+    if (w == old_w && h == old_h) {
+        pthread_mutex_lock(&lock);
+        refreshes = r;
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    if (ctx == EGL_NO_CONTEXT) {   // before the GL context: it will be made at this size
+        pthread_mutex_lock(&lock);
+        width = w;
+        height = h;
+        refreshes = r;
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    find_game_state();   // a fold may arrive before the first swap discovers the cached engine state
+    if (!make_pbuffer(w, h)) {
+        LOG("cannot resize the pbuffer to %dx%d: 0x%x", w, h, eglGetError());
+        if (!make_pbuffer(old_w, old_h)) {
+            LOG("cannot restore the %dx%d pbuffer", old_w, old_h);
+            exit(1);
+        }
+        return 0;
+    }
+    pthread_mutex_lock(&lock);
+    width = w;
+    height = h;
+    refreshes = r;
+    generation++;
+    int gen = generation;
+    for (int i = 0; i < DD_BUFFERS; i++) {
+        buffer_free[i] = 1;
+        if (buffer_fence[i] >= 0)
+            close(buffer_fence[i]);
+        buffer_fence[i] = -1;
+    }
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+    destroy_buffers();
+    create_buffers(gen);
+    update_game_canvas();
+    // Keep gl4es's viewport cache in sync too. Offscreen render targets retain their own size;
+    // when the game next binds framebuffer 0 it reads the refreshed display dimensions above.
+    GLint framebuffer;
+    gles.GetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+    if (!framebuffer) {
+        void (*viewport)(GLint, GLint, GLsizei, GLsizei) = gl4es_GetProcAddress("glViewport");
+        if (viewport)
+            viewport(0, 0, width, height);
+    }
+    LOG("resized to %dx%d (generation %d)", w, h, gen);
+    return 1;
+}
+
+// applies a DD_SURFACE the reader left for the game thread; 1 if the size changed and the game
+// should get the resize events
+static int apply_resize(void) {
+    int w, h, r;
+    pthread_mutex_lock(&lock);
+    if (!resize_pending) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    w = pending_w;
+    h = pending_h;
+    r = pending_refreshes;
+    resize_pending = 0;
+    pthread_mutex_unlock(&lock);
+    return resize_gl(w, h, r);
 }
 
 // the framebuffer the game asked for (SDL_GL_GetAttribute would query GL, which isn't there yet)
@@ -1019,15 +1303,23 @@ SDL_GLContext SDL_GL_CreateContext(SDL_Window *window) {
     libgles = dlopen("libGLESv2.so", RTLD_NOW);
 #define GET(f) gles.f = gles_proc("gl" #f)
     GET(GetIntegerv); GET(ActiveTexture); GET(BindTexture); GET(BindFramebuffer);
-    GET(GenTextures); GET(TexParameteri); GET(CopyTexSubImage2D); GET(Flush); GET(Finish);
+    GET(GenTextures); GET(DeleteTextures); GET(TexParameteri); GET(CopyTexSubImage2D);
+    GET(Flush); GET(Finish);
 #undef GET
+    get_client_buffer = (void *)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+    create_image = (void *)eglGetProcAddress("eglCreateImageKHR");
+    destroy_image = (void *)eglGetProcAddress("eglDestroyImageKHR");
+    target_texture = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (!get_client_buffer || !create_image || !destroy_image || !target_texture) {
+        LOG("EGL image functions missing");
+        return NULL;
+    }
     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, NULL, NULL);
     dd_fence_init();
     const EGLint attrs[] = { EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
                              EGL_DEPTH_SIZE, depth, EGL_STENCIL_SIZE, stencil,
                              EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE };
-    EGLConfig config;
     EGLint n = 0;
     if (!eglChooseConfig(dpy, attrs, &config, 1, &n) || n < 1) {
         LOG("no EGL config (depth %d stencil %d)", depth, stencil);
@@ -1044,7 +1336,7 @@ SDL_GLContext SDL_GL_CreateContext(SDL_Window *window) {
     set_getprocaddress(gles_proc);
     set_getmainfbsize(main_fb_size);
     initialize_gl4es();
-    create_buffers();
+    create_buffers(generation);
     LOG("GLES 2 context %dx%d (depth %d stencil %d), gl4es initialised", width, height, depth, stencil);
     return ctx;
 }
@@ -1086,6 +1378,7 @@ int SDL_GL_GetSwapInterval(void) {
 
 void SDL_GL_SwapWindow(SDL_Window *window) {
     (void)window;
+    wait_game_active();
     check_game_state();
     if (bench)
         bench_screen();
@@ -1094,6 +1387,8 @@ void SDL_GL_SwapWindow(SDL_Window *window) {
     int i = 0, need = DD_BUFFERS - 1;
     pthread_mutex_lock(&lock);
     for (;;) {
+        while (game_paused)
+            pthread_cond_wait(&changed, &lock);
         int nfree = 0;
         for (int j = 0; j < DD_BUFFERS; j++)
             if (buffer_free[j]) {
@@ -1130,7 +1425,7 @@ void SDL_GL_SwapWindow(SDL_Window *window) {
             LOG("no native fence: glFinish at every swap");
         gles.Finish();
     }
-    dd_msg m = { DD_PRESENT, i, 0, 0, 0 };
+    dd_msg m = { DD_PRESENT, i, generation, 0, 0 };
     dd_send(sock, &m, done);
     if (done >= 0)
         close(done);
@@ -1157,11 +1452,34 @@ static int mouse_x, mouse_y;
 
 static SDL_Event second;   // the other half of a message that becomes two events
 static int has_second;
+static SDL_Event resize_second;   // SDL_WINDOWEVENT_SIZE_CHANGED after SDL_WINDOWEVENT_RESIZED
+static int has_resize_second;
 
 static int next_event(SDL_Event *e) {
     if (has_second) {
         *e = second;
         has_second = 0;
+        return 1;
+    }
+    if (has_resize_second) {
+        *e = resize_second;
+        has_resize_second = 0;
+        return 1;
+    }
+    if (apply_resize()) {
+        // the game thread: the pbuffer and shared buffers are new, and the game gets the resize it
+        // would get from a window manager. Some engines act on RESIZED, others on SIZE_CHANGED.
+        Uint32 id = the_window ? SDL_GetWindowID(the_window) : 0;
+        memset(e, 0, sizeof *e);
+        e->type = SDL_WINDOWEVENT;
+        e->window.windowID = id;
+        e->window.event = SDL_WINDOWEVENT_RESIZED;
+        e->window.data1 = width;
+        e->window.data2 = height;
+        e->common.timestamp = SDL_GetTicks();
+        resize_second = *e;
+        resize_second.window.event = SDL_WINDOWEVENT_SIZE_CHANGED;
+        has_resize_second = 1;
         return 1;
     }
     if (real.PollEvent(e))
@@ -1424,6 +1742,7 @@ static int next_for_game(SDL_Event *ev) {
 
 int SDL_PollEvent(SDL_Event *ev) {
     connect_app();
+    wait_game_active();
     if (!ev) {
         if (held < 0 && q_len > 0)
             return 1;

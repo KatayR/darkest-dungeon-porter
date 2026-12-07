@@ -9,8 +9,10 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Insets;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -142,9 +144,20 @@ import org.w3c.dom.Node;
  */
 public class DDActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "DDActivity";
-    /** Heights the game can render at (16:9); the display scales the frames to the screen for free. */
-    private static final int[] HEIGHTS = { 2160, 1440, 1080, 900, 720, 540 };
-    private static final int DEFAULT_HEIGHT = 1080;
+    /**
+     * Resolutions: a percentage of the largest 16:9 area that fits the screen, or of the whole screen
+     * (the phone's own resolution and aspect ratio). Encoded as aspect * 1000 + percent (see
+     * optionAspect and optionScale). The display scales the frames to the screen for free; lower
+     * percentages save battery.
+     */
+    private static final int[] SCALES = { 100, 75, 50 };
+    private static final int FIT_16_9 = ScreenResolution.FIT_16_9, SCREEN = ScreenResolution.SCREEN;
+    private static final int DEFAULT_SCALE = 100;
+    private static final int DEFAULT_RESOLUTION = encode(FIT_16_9, DEFAULT_SCALE);
+    private static final int[] RESOLUTIONS = {
+            encode(FIT_16_9, 100), encode(FIT_16_9, 75), encode(FIT_16_9, 50),
+            encode(SCREEN, 100), encode(SCREEN, 75), encode(SCREEN, 50),
+    };
     /** Frame rates that divide the 60 Hz refresh evenly: each frame stays up for whole refreshes. */
     private static final int[] FPS = { 60, 30, 20, 15 };
     private static final int SCANCODE_ESCAPE = 41;   // SDL_SCANCODE_ESCAPE
@@ -182,6 +195,8 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
 
     private static native int nativeStart(DDActivity activity, String socketName, int width, int height,
                                           int frameRefreshes);
+    private static native void nativeSetResolution(int width, int height, int frameRefreshes);
+    private static native void nativeSetPaused(boolean paused);
     private static native void nativeSetSurface(Object surface);
     private static native void nativeMoveCursor(float dx, float dy);
     private static native void nativeSetCursor(float x, float y);
@@ -196,6 +211,16 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
     private Process gameProcess;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int gameW, gameH;   // 0 until the game starts
+    private int resolution = DEFAULT_RESOLUTION;   // aspect * 1000 + percent
+    private int fixedHeight;                        // debug "height" extra: a fixed height instead
+    private int frameRate = FPS[0];
+    private boolean stretchImage;                  // original 16:9 layout stretched to fill the window
+    private int viewW, viewH;                       // where the game is shown (16:9 band or whole window)
+    private FrameLayout gameRoot;                   // the game screen's root, watched for size changes
+    private int lastRootW, lastRootH;               // its last laid-out size
+    private int lastRefreshes;                      // the last display refreshes per frame sent
+    private boolean gameStarted;                    // nativeStart succeeded: a resize can be sent
+    private boolean activityResumed;
     private GameView view;
     private boolean textInput;  // the game wants text: the keyboard is up
     private float lastClickY, lowestClickY;   // when the game asked for text, 0 (top) to 1 (see panAboveKeyboard)
@@ -240,8 +265,8 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         }
         Intent intent = getIntent();
         if (intent.hasExtra("height"))   // launch options ("args") only in debug builds: any app can send this
-            start(intent.getIntExtra("height", DEFAULT_HEIGHT), intent.getIntExtra("fps", FPS[0]),
-                    debuggable() ? intent.getStringExtra("args") : null);
+            start(preferredResolution(), intent.getIntExtra("fps", FPS[0]),
+                    debuggable() ? intent.getStringExtra("args") : null, intent.getIntExtra("height", 0));
         else
             showLaunchScreen(null, null);
         hideSystemBars();   // needs the content view
@@ -279,7 +304,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
      */
     private View hub(Context c, boolean installed) {
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        int height = prefs.getInt("height", DEFAULT_HEIGHT), fps = prefs.getInt("fps", FPS[0]);
+        int option = preferredResolution(), fps = prefs.getInt("fps", FPS[0]);
         List<String> dlcs = installed ? imported().subList(1, imported().size()) : new ArrayList<>();
         int mods = installed ? installedMods().size() : 0;
         String store = gogGame() ? "GOG" : "Steam";
@@ -296,7 +321,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
                 : offRow(c, R.drawable.ic_mods, "Mods", "Import the game first"));
         addRow(rows, row(c, R.drawable.ic_saves, "Save file", hasSaves() ? "Import or export" : "No saves yet",
                 Page.SAVE_FILE));
-        addRow(rows, row(c, R.drawable.ic_display, "Display", resolution(height) + " · " + fps + " FPS", Page.DISPLAY));
+        addRow(rows, row(c, R.drawable.ic_display, "Display", resolution(option) + " · " + fps + " FPS", Page.DISPLAY));
 
         LinearLayout game = column(c);
         TextView name = text(c, "Darkest Dungeon", 30, TEXT);
@@ -312,7 +337,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         play.setTextSize(20);
         play.setMinWidth(dp(c, 260));
         play.setMinHeight(dp(c, 56));
-        play.setOnClickListener(b -> start(height, fps, null));
+        play.setOnClickListener(b -> start(option, fps, null));
         play.setEnabled(installed);
         if (!installed) {
             play.setBackgroundTintList(ColorStateList.valueOf(BUTTON));
@@ -327,7 +352,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
             // the save in profile_0 (or -profile's), without the save list's checks (missing DLC, a corrupted
             // slot); see notes/todo.md
             Button direct = button(c, "Load save directly", BUTTON, TEXT);
-            direct.setOnClickListener(b -> start(height, fps, "-skipfeflow"));
+            direct.setOnClickListener(b -> start(option, fps, "-skipfeflow"));
             right.addView(direct, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.TOP));
         }
@@ -667,12 +692,22 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
     /** Display: the resolution and frame rate, each kept as soon as it is picked. */
     private void displayPage(Context c, LinearLayout card) {
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        Spinner heights = dropdown(c, DDActivity::resolution, HEIGHTS, prefs.getInt("height", DEFAULT_HEIGHT));
-        heights.setOnItemSelectedListener(keep(prefs, "height", HEIGHTS));
+        Spinner scales = dropdown(c, this::resolution, RESOLUTIONS, preferredResolution());
+        scales.setOnItemSelectedListener(keep(prefs, "resolution", RESOLUTIONS));
         Spinner rates = dropdown(c, f -> f + " FPS", FPS, prefs.getInt("fps", FPS[0]));
         rates.setOnItemSelectedListener(keep(prefs, "fps", FPS));
         card.addView(text(c, "Resolution (lower saves battery)", 14, MUTED));
-        card.addView(heights, below(c, 4));
+        card.addView(scales, below(c, 4));
+        card.addView(text(c, "Screen uses the display's resolution. The game normally adds its own 16:9 bars.",
+                13, MUTED), below(c, 8));
+        CheckBox stretch = new CheckBox(c);
+        stretch.setText("Stretch image to fill screen");
+        stretch.setChecked(prefs.getBoolean("stretchImage", false));
+        stretch.setOnCheckedChangeListener((b, checked) ->
+                prefs.edit().putBoolean("stretchImage", checked).apply());
+        card.addView(stretch, below(c, 8));
+        card.addView(text(c, "Unchecked: keep black bars and correct proportions. Checked: stretch the original "
+                + "layout to fill the display. Applied on the next launch.", 13, MUTED), below(c, 4));
         card.addView(text(c, "Frame rate (lower saves battery)", 14, MUTED), below(c, 16));
         card.addView(rates, below(c, 4));
     }
@@ -691,8 +726,67 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         };
     }
 
-    private static String resolution(int height) {
-        return height * 16 / 9 + " × " + height + (height == 2160 ? " (4K)" : "");
+    private static int encode(int aspect, int scale) {
+        return aspect * 1000 + scale;
+    }
+
+    private static int optionAspect(int option) {
+        return option / 1000;
+    }
+
+    private static int optionScale(int option) {
+        return option % 1000;
+    }
+
+    /** "16:9 · 100% (2184 × 1228)" or "Screen · 100% (2184 × 1968)": the render size on this screen. */
+    private String resolution(int option) {
+        int[] game = gameSize(option, 0);
+        String aspect = optionAspect(option) == SCREEN ? "Screen" : "16:9";
+        return aspect + " · " + optionScale(option) + "% (" + game[0] + " × " + game[1] + ")";
+    }
+
+    /** The saved resolution, or the one closest to the old fixed "height" setting (which it replaces). */
+    private int preferredResolution() {
+        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        int option = prefs.getInt("resolution", 0);
+        if (option > 0)
+            return option;
+        int scale = prefs.getInt("scale", 0);
+        if (scale <= 0) {
+            int oldHeight = prefs.getInt("height", 0);
+            int[] window = windowSize();
+            scale = oldHeight > 0
+                    ? ScreenResolution.nearestScale(oldHeight, window[0], window[1], SCALES)
+                    : DEFAULT_SCALE;
+        }
+        option = encode(FIT_16_9, scale);
+        prefs.edit().putInt("resolution", option).remove("scale").remove("height").apply();
+        return option;
+    }
+
+    /** The window's size in pixels: the root view's once it is laid out, WindowMetrics before that. */
+    private int[] windowSize() {
+        if (gameRoot != null && gameRoot.getWidth() >= 2 && gameRoot.getHeight() >= 2)
+            return new int[] { gameRoot.getWidth(), gameRoot.getHeight() };
+        Rect bounds = getWindowManager().getCurrentWindowMetrics().getBounds();
+        return new int[] { bounds.width(), bounds.height() };
+    }
+
+    private int[] gameSize(int option, int fixedHeight) {
+        int[] window = windowSize();
+        int aspect = fixedHeight > 0 ? FIT_16_9 : optionAspect(option);
+        return ScreenResolution.game(window[0], window[1], optionScale(option), fixedHeight, aspect);
+    }
+
+    private int[] viewSize(int option) {
+        int[] window = windowSize();
+        int aspect = stretchImage ? SCREEN : fixedHeight > 0 ? FIT_16_9 : optionAspect(option);
+        return ScreenResolution.view(window[0], window[1], aspect);
+    }
+
+    /** Display refreshes per game frame: each frame stays up for whole refreshes (see FPS). */
+    private int refreshesFor(int fps) {
+        return Math.max(1, Math.round(getDisplay().getRefreshRate() / fps));
     }
 
     /** The APK's versionName, as build.gradle sets it. */
@@ -963,22 +1057,39 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     /** Starts the game; `gameArgs`, if not null, are its launch options (DD_GAME_ARGS). */
-    private void start(int height, int fps, String gameArgs) {
-        gameH = height;
-        gameW = height * 16 / 9;
-        Log.i(TAG, "Play: " + gameW + "x" + gameH + " at " + fps + " FPS" + (gameArgs != null ? ", " + gameArgs : ""));
+    private void start(int option, int fps, String gameArgs) {
+        start(option, fps, gameArgs, 0);
+    }
+
+    /** Starts the game; `fixedHeight` (the debug "height" extra) overrides the resolution when above 0. */
+    private void start(int option, int fps, String gameArgs, int fixedHeight) {
+        resolution = option;
+        this.fixedHeight = fixedHeight;
+        frameRate = fps;
+        stretchImage = getPreferences(MODE_PRIVATE).getBoolean("stretchImage", false);
+        int[] game = gameSize(option, fixedHeight);
+        gameW = game[0];
+        gameH = game[1];
+        int[] shown = viewSize(option);
+        viewW = shown[0];
+        viewH = shown[1];
+        Log.i(TAG, "Play: " + gameW + "x" + gameH + " at " + fps + " FPS ("
+                + (fixedHeight > 0 ? "fixed height " + fixedHeight : resolution(option))
+                + (gameArgs != null ? ", " + gameArgs : "") + ")");
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
         touchMode = prefs.getBoolean("touch", false);
         holdRightClick = prefs.getBoolean("holdRightClick", true);
         touchCursor = prefs.getBoolean("touchCursor", true);
         walkButtons = prefs.getBoolean("walkButtons", true);
         view = new GameView(this);
+        view.setLayoutParams(new FrameLayout.LayoutParams(viewW, viewH, Gravity.CENTER));
         view.getHolder().setFixedSize(gameW, gameH);
         view.getHolder().addCallback(this);
         view.setOnTouchListener((v, e) -> onTouch(e));
         achievements = new Achievements(prefs, new File(gameDir(), "localization/achievements.string_table.xml"));
         achievements.addSaves(savesDir());   // done before: loading a campaign reports them again
         FrameLayout layout = new FrameLayout(this);
+        layout.setBackgroundColor(0xFF000000);   // the bars beside a 16:9 game on a narrower screen
         layout.addView(view);
         layout.addView(shiftButton());   // over the game, not moved by panAboveKeyboard
         layout.addView(walkLeft = walkButton("◀︎", KeyEvent.KEYCODE_DPAD_LEFT, Gravity.START));
@@ -988,6 +1099,15 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         layout.addView(achievementsList());
         layout.addView(popup());
         setContentView(layout);
+        gameRoot = layout;
+        layout.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int w = right - left, h = bottom - top;
+            if (gameStarted && (w != lastRootW || h != lastRootH)) {
+                lastRootW = w;
+                lastRootH = h;
+                handler.post(this::applyScreenLayout);
+            }
+        });
         // the keyboard (and the bars that may show with it) cover the game rather than resizing it;
         // panAboveKeyboard moves it instead
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
@@ -999,16 +1119,67 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         });
 
         String socket = "ddport." + android.os.Process.myPid();
-        int refreshes = Math.max(1, Math.round(getDisplay().getRefreshRate() / fps));
+        int refreshes = refreshesFor(fps);
         if (nativeStart(this, socket, gameW, gameH, refreshes) != 0) {
             Log.e(TAG, "cannot start the frame receiver");
             return;
         }
+        gameStarted = true;
+        nativeSetPaused(!activityResumed);
+        lastRootW = layout.getWidth();
+        lastRootH = layout.getHeight();
+        lastRefreshes = refreshes;
+        applyScreenLayout();   // the laid-out size may differ from WindowMetrics by the bars
         nativeShowCursor(!touchMode || touchCursor);
         inputManager = getSystemService(InputManager.class);
         inputManager.registerInputDeviceListener(padListener, handler);
         checkPads();
         startGame(socket, gameArgs);
+    }
+
+    /**
+     * Fits the game to the current window: a 16:9 band with black bars, or the whole window for the
+     * Screen resolution, and a render size that is the chosen percentage of that. Called at start,
+     * after a fold/unfold or a window resize, and on a display change.
+     */
+    private void applyScreenLayout() {
+        if (!gameStarted || view == null)
+            return;
+        int[] window = windowSize();
+        int[] game = gameSize(resolution, fixedHeight);
+        int[] shown = viewSize(resolution);
+        boolean gameChanged = game[0] != gameW || game[1] != gameH;
+        boolean viewChanged = shown[0] != viewW || shown[1] != viewH;
+        int refreshes = refreshesFor(frameRate);
+        if (!gameChanged && !viewChanged && refreshes == lastRefreshes)
+            return;
+        if (viewChanged) {
+            viewW = shown[0];
+            viewH = shown[1];
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
+            lp.width = viewW;
+            lp.height = viewH;
+            view.setLayoutParams(lp);
+        }
+        if (gameChanged) {
+            gameW = game[0];
+            gameH = game[1];
+            view.getHolder().setFixedSize(gameW, gameH);
+        }
+        if (gameChanged || refreshes != lastRefreshes) {
+            lastRefreshes = refreshes;
+            nativeSetResolution(gameW, gameH, refreshes);
+        }
+        Log.i(TAG, "screen " + window[0] + "x" + window[1] + ": game " + gameW + "x" + gameH
+                + " shown at " + viewW + "x" + viewH + ", " + refreshes + " refreshes per frame");
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        hideSystemBars();
+        if (gameStarted)
+            handler.post(this::applyScreenLayout);
     }
 
     private void hideSystemBars() {
@@ -1052,6 +1223,8 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
             pb.environment().put("DD_NATIVE_DIR", nativeDir);
             pb.environment().put("DD_SOCKET", socket);
             pb.environment().put("LD_LIBRARY_PATH", nativeDir);
+            if (stretchImage)
+                pb.environment().put("DD_STRETCH_IMAGE", "1");
             if (gameArgs != null)
                 pb.environment().put("DD_GAME_ARGS", gameArgs);
             if (debuggable())
@@ -1078,6 +1251,26 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Exception e) {
             Log.e(TAG, "cannot start the game", e);
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        if (gameStarted)
+            nativeSetPaused(false);
+    }
+
+    @Override
+    protected void onPause() {
+        activityResumed = false;
+        if (gameStarted) {
+            holdShift(false);
+            holdWalk(0);
+            releaseMouse();
+            nativeSetPaused(true);
+        }
+        super.onPause();
     }
 
     @Override
@@ -1151,7 +1344,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
      * hold drags.
      */
     private void trackpad(MotionEvent e) {
-        View v = getWindow().getDecorView();
+        View v = view != null ? view : getWindow().getDecorView();
         float scale = SPEED * gameW / Math.max(1, v.getWidth());
         switch (e.getActionMasked()) {
         case MotionEvent.ACTION_DOWN:

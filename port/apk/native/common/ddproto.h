@@ -13,11 +13,14 @@
 enum {
     // app -> game
     DD_SURFACE = 1,   // a=width b=height: the size the game renders at; c=display refreshes per game
-                      // frame (1 = 60 FPS, 2 = 30). Sent once after connecting.
+                      // frame (1 = 60 FPS, 2 = 30). Sent after connecting and again on a fold/unfold or
+                      // any other screen change; the game resizes at its next event poll.
     DD_MOUSE_MOVE,    // a=x b=y in game pixels (absolute)
     DD_MOUSE_BUTTON,  // a=SDL button (1 left, 3 right) b=1 down / 0 up
     DD_KEY,           // a=SDL scancode b=1 down / 0 up
-    DD_RELEASE,       // a=buffer index: the app no longer shows it, the game may draw into it again
+    DD_RELEASE,       // a=buffer index, b=buffer generation (DD_BUFFERS_MSG d): the app no longer
+                      // shows it, the game may draw into it again. A release from an older generation
+                      // is ignored.
     DD_FOCUS,         // a=1 the game is on screen / 0 it isn't (the game ignores input without focus)
     DD_TEXT,          // a=one typed character (Unicode code point)
     DD_PAD,           // a=1 a game controller is connected / 0 none is
@@ -25,9 +28,10 @@ enum {
     DD_PAD_AXIS,      // a=SDL_GameControllerAxis b=value (sticks -32768..32767, triggers 0..32767)
 
     // game -> app
-    DD_BUFFERS_MSG,   // a=count b=width c=height; followed by `count` AHardwareBuffer handle packets
-                      // (AHardwareBuffer_sendHandleToUnixSocket)
-    DD_PRESENT,       // a=buffer index holding a finished frame
+    DD_BUFFERS_MSG,   // a=count b=width c=height d=generation; followed by `count` AHardwareBuffer
+                      // handle packets (AHardwareBuffer_sendHandleToUnixSocket). Sent again with a new
+                      // generation whenever the game resizes.
+    DD_PRESENT,       // a=buffer index holding a finished frame, b=its buffer generation
     DD_CURSOR,        // a=width b=height c=hot x d=hot y; followed by one packet of width*height RGBA
     DD_CURSOR_SHOW,   // a=1 visible / 0 hidden
     DD_WARP,          // a=x b=y: the game moved the mouse
@@ -40,6 +44,9 @@ enum {
                       // doesn't
     DD_ACHIEVEMENT,   // a=length; followed by one packet of `a` bytes: the id of an achievement the game
                       // reports as completed (no NUL). Loading a campaign reports all it has done.
+    // app -> game (appended so existing message numbers stay unchanged)
+    DD_PAUSE,         // a=1 activity paused or no display surface / 0 resumed with a surface.
+                      // Applied by the reader immediately: mute audio, gate the game loop and SDL clock.
 };
 
 typedef struct {

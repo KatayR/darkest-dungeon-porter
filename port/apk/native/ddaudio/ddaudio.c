@@ -21,6 +21,14 @@
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "ddaudio", __VA_ARGS__)
 
+// Set from ddglue's socket reader, independently of the game's event polling/rendering.
+// Keep queued samples for resume instead of letting the audio timeline run while hidden.
+static atomic_int app_paused = 1;
+
+void ddaudio_set_paused(int paused) {
+    atomic_store_explicit(&app_paused, !!paused, memory_order_release);
+}
+
 // ALSA values (alsa/pcm.h)
 enum { STREAM_PLAYBACK = 0 };
 enum { MODE_NONBLOCK = 1 };
@@ -115,6 +123,10 @@ static void ring_copy(snd_pcm_t *pcm, uint64_t pos, char *buf, uint64_t n, int t
 static aaudio_data_callback_result_t play(AAudioStream *stream, void *user, void *out, int32_t frames) {
     (void)stream;
     snd_pcm_t *pcm = user;
+    if (atomic_load_explicit(&app_paused, memory_order_acquire)) {
+        memset(out, 0, (size_t)frames * pcm->frame_bytes);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
     uint64_t read = atomic_load_explicit(&pcm->read, memory_order_relaxed);
     uint64_t have = atomic_load_explicit(&pcm->written, memory_order_acquire) - read;
     uint64_t n = have < (uint64_t)frames ? have : (uint64_t)frames;
