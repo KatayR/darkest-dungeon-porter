@@ -322,8 +322,8 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         FrameLayout right = new FrameLayout(c);   // the game in the middle, the app's version at the bottom right
         right.addView(game, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
-        if (debuggable() && installed) {
-            // at the top right, debug builds only: the game's own launch option, no front end, straight into
+        if (installed) {
+            // at the top right: the game's own launch option, no front end, straight into
             // the save in profile_0 (or -profile's), without the save list's checks (missing DLC, a corrupted
             // slot); see notes/todo.md
             Button direct = button(c, "Load save directly", BUTTON, TEXT);
