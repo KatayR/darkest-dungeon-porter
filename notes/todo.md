@@ -1593,6 +1593,11 @@ The game checks 145 launch options in all, in Steam 28212: `Darkest::ParseArgume
 - [x] Host (`main.c`): splits `DD_GAME_ARGS` on spaces into the game's argv (at most 13 options).
 - [x] Checked on the A34 with GOG 27987 and its Cove save. The loading screen came at 4.75 s after the tap (about 22 s through the front end) and was done at 18.09 s. One click later the dungeon was in play. The party (one Vestal) is the same as in the save.
 - [ ] Next: what `-disable_monster_pre_loading` and `-disable_audio_loading_wait` do.
+- [x] 2026-12-10, on request: the button shows in release builds too. The hub's condition is now only "the game is imported". The intent's `args` extra stays debug-only. The release Java compiles; not run on a phone (none attached).
+  - What a player gets: always the save in `profile_0`, not the last one played; no corrupted-slot or missing-DLC prompt and no analytics dialog; whether the save's mods load is still unchecked (above).
+  - [ ] Not known: what `-skipfeflow` does when `profile_0` has no save (a fresh install, or a campaign only in another slot). Debug use always had one. To check without touching real saves, start a debug build with `-skipfeflow -profile <a name that doesn't exist>`. If it goes wrong, show the button only when `profile_0/persist.game.json` exists.
+- [x] Released as 0.7.2 (versionCode 22, tag on `9310218`), on request, not run on a phone; the README has a line on the button under step 4. Signed with the upload key (`963301da…3196934`, checked with `apksigner`), with `get-steam-game.bat`, `get-saves.bat` and `get-steam-mods.bat`; the downloaded APK matches the signed one.
+  - Built on the PC that built 0.6.2, with its natives of 30 Oct (`build-natives.sh` and the patches haven't changed since): `libbox64.so`, `libGL.so` and `libSDL2.so` are byte-identical to 0.6.2's. 0.7.0 and 0.7.1 carry another build of those three (same sizes, other bytes). `libddglue.so` and `libddview.so` differ from 0.7.1's only in the build ID.
 
 ### Green scene on PowerVR without GL_OES_texture_3D (2026-10-30)
 - **Seen (a player, Moto g54 5G, MediaTek Dimensity 7020 / PowerVR BXM-8-256, Android 15, 0.6.0, 1080p):** in the game the characters and the background are plain green; items and menus draw.
