@@ -46,6 +46,7 @@ Other devices may work. Reports are welcome.
    - The app unpacks only the game data and converts six shaders to OpenGL ES.
    - You can delete the installers or zip afterwards.
 4. Under **Display**, choose a resolution (4K, 1440p, 1080p, 900p, 720p or 540p) and a frame rate (60/30/20/15), then go back and tap **Play**. Lower settings save battery; resolutions above the screen's own are scaled down, so they look slightly sharper but cost much more GPU time.
+   - **Load save directly**, at the top right of the launch screen, starts the game in the first save slot, without the intro, the title screen or the save list. It also skips the game's prompts about a damaged save or missing DLC. For a new campaign or another slot, use **Play**.
 
 ## Saves
 Saves are kept in the app's private storage, so uninstalling the app deletes them. **Save file** on the launch screen lists each campaign (hamlet name, week, play time, last save) and copies them out and back in:
