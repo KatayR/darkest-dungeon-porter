@@ -160,6 +160,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
             "That file isn't a Darkest Dungeon or DLC installer from GOG, or the Steam zip.";
     private static final String DAMAGED = "The file looks damaged or incomplete. Try copying it to the phone again.";
     private static final String PROJECT_FILE = "project.xml";   // marks a mod's folder
+    private static final String PROJECT_DISABLED = "project.xml.disabled";   // a disabled mod's project file
     private static final String NOT_A_MOD = "That file has no Darkest Dungeon mods in it: no folder in it has a project.xml "
             + "or the game's data folders (heroes, trinkets and so on).";
     private static final String NOT_AN_ARCHIVE = "That file isn't a zip, 7z or RAR archive.";
@@ -511,7 +512,9 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
                 + "From Nexus Mods and other sites: download the mod's file, on the phone or on a PC and copy it "
                 + "over, and pick it with Add mods. Archives with a password or split into parts need to be "
                 + "unpacked on a PC and zipped again.\n\n"
-                + "Adding a mod that is already installed replaces it, so a newer version updates it.";
+                + "Adding a mod that is already installed replaces it, so a newer version updates it.\n\n"
+                + "Disable turns a mod off for every save without removing it; Delete removes it. "
+                + "Which mods a save uses is still chosen in the game's own mod screen.";
         SpannableString text = new SpannableString(message);
         int at = message.indexOf(subscribed);
         text.setSpan(new StyleSpan(Typeface.BOLD), at, at + subscribed.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -548,26 +551,64 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    /** Mods: each installed mod by its title, two to a line. */
+    /**
+     * Mods: each installed mod by its title, a line each, with Disable/Enable and Delete. Disabling
+     * renames the mod's project.xml to project.xml.disabled, so the game no longer sees the mod; the
+     * folder and its files stay where they are. Deleting removes the folder.
+     */
     private void modsPage(Context c, LinearLayout card) {
         List<Mod> mods = installedMods();
         if (mods.isEmpty())
             card.addView(text(c, "None yet. Add takes zip, 7z or RAR files with one or more mods in them.", 14, MUTED));
-        for (int i = 0; i < mods.size(); i += 2) {
+        for (int i = 0; i < mods.size(); i++) {
+            Mod mod = mods.get(i);
             if (i > 0)
                 card.addView(divider(c));
-            LinearLayout pair = new LinearLayout(c);
-            for (int j = i; j < i + 2; j++) {
-                TextView t = text(c, j < mods.size() ? mods.get(j).title : "", 16, TEXT);
-                t.setPadding(0, dp(c, 10), 0, dp(c, 10));
-                LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
-                if (j == i)
-                    half.rightMargin = dp(c, 32);
-                pair.addView(t, half);
-            }
-            card.addView(pair, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout row = new LinearLayout(c);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(c, 6), 0, dp(c, 6));
+            TextView t = text(c, mod.enabled ? mod.title : mod.title + " (disabled)", 16,
+                    mod.enabled ? TEXT : MUTED);
+            row.addView(t, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+            Button toggle = button(c, mod.enabled ? "Disable" : "Enable", BUTTON, TEXT);
+            toggle.setMinWidth(dp(c, 110));
+            toggle.setOnClickListener(b -> setModEnabled(mod, !mod.enabled));
+            row.addView(toggle, wrap());
+            Button delete = button(c, "Delete", BUTTON, TEXT);
+            delete.setMinWidth(dp(c, 100));
+            LinearLayout.LayoutParams deleteLp = wrap();
+            deleteLp.leftMargin = dp(c, 8);
+            delete.setOnClickListener(b -> askDeleteMod(mod));
+            row.addView(delete, deleteLp);
+            card.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT));
         }
+    }
+
+    /** Disables or enables a mod by renaming its project file, then redraws the Mods page. */
+    private void setModEnabled(Mod mod, boolean enabled) {
+        File from = new File(mod.dir, enabled ? PROJECT_DISABLED : PROJECT_FILE);
+        File to = new File(mod.dir, enabled ? PROJECT_FILE : PROJECT_DISABLED);
+        if (from.isFile() && !to.exists() && from.renameTo(to))
+            showLaunchScreen(null, null);
+        else
+            showLaunchScreen(enabled ? "Couldn't enable mod" : "Couldn't disable mod",
+                    mod.title + " could not be " + (enabled ? "enabled." : "disabled."));
+    }
+
+    /** Asks before deleting a mod's folder for good. */
+    private void askDeleteMod(Mod mod) {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Delete mod")
+                .setMessage("Delete " + mod.title + "? Its files are removed from the phone. "
+                        + "Saves that use it will load without it.")
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("Delete", (d, w) -> saveTask("Deleting mod.", "Mod deleted",
+                        "Couldn't delete mod", () -> {
+                            deleteTree(mod.dir);
+                            return mod.title + " is deleted.";
+                        }))
+                .show();
     }
 
     /** Save file: Import and Export side by side (Export only once there are saves), then the campaigns. */
@@ -2286,24 +2327,30 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
         return roots.get(0);
     }
 
-    /** An installed mod: its folder in mods/ and its title (the folder's name if it has none). */
+    /** An installed mod: its folder in mods/, its title (the folder's name if it has none), and
+     *  whether it is enabled (its project file is project.xml, not project.xml.disabled). */
     private static final class Mod {
         final File dir;
         final String title;
+        final boolean enabled;
 
-        Mod(File dir, String title) {
+        Mod(File dir, String title, boolean enabled) {
             this.dir = dir;
             this.title = title;
+            this.enabled = enabled;
         }
     }
 
-    /** The folders in mods/ that hold a project.xml, by title. */
+    /** The folders in mods/ that hold a project.xml or a project.xml.disabled, by title. */
     private List<Mod> installedMods() {
         List<Mod> mods = new ArrayList<>();
         File[] dirs = modsDir().listFiles();
         if (dirs != null)
             for (File dir : dirs) {
                 File project = new File(dir, PROJECT_FILE);
+                boolean enabled = project.isFile();
+                if (!enabled)
+                    project = new File(dir, PROJECT_DISABLED);
                 if (!project.isFile())
                     continue;
                 String title = "";
@@ -2312,7 +2359,7 @@ public class DDActivity extends Activity implements SurfaceHolder.Callback {
                 } catch (IOException e) {
                     Log.w(TAG, "unreadable " + project, e);
                 }
-                mods.add(new Mod(dir, title.isEmpty() ? dir.getName() : title));
+                mods.add(new Mod(dir, title.isEmpty() ? dir.getName() : title, enabled));
             }
         mods.sort(Comparator.comparing(m -> m.title.toLowerCase(Locale.ROOT)));
         return mods;
